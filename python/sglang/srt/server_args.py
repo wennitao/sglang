@@ -386,6 +386,10 @@ class ServerArgs:
     stream_response_default_include_usage: bool = False
     incremental_streaming_output: bool = False
     enable_streaming_session: bool = False
+    # Speculative-verify-only server: this server does not run normal generation.
+    # It accepts SpecInit/SpecVerify/SpecFinish requests and runs only the
+    # target-model forward (prefill + verify). Edge devices supply draft tokens.
+    enable_spec_verify_server: bool = False
     random_seed: Optional[int] = None
     constrained_json_whitespace_pattern: Optional[str] = None
     constrained_json_disable_any_whitespace: bool = False
@@ -4655,6 +4659,18 @@ class ServerArgs:
             action="store_true",
             default=ServerArgs.enable_streaming_session,
             help="Enable streaming session mode and StreamingSession wrapper.",
+        )
+        parser.add_argument(
+            "--enable-spec-verify-server",
+            action="store_true",
+            default=ServerArgs.enable_spec_verify_server,
+            help=(
+                "Run as a speculative-verify-only server. The server will not "
+                "accept normal /generate requests; instead it exposes "
+                "/spec_init, /spec_verify, /spec_finish so that edge devices "
+                "can produce draft tokens locally and have the target model "
+                "verify them centrally."
+            ),
         )
         parser.add_argument(
             "--random-seed",

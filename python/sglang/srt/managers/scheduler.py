@@ -470,6 +470,14 @@ class Scheduler(
         # Init prefill kv split size when deterministic inference is enabled with various attention backends
         self.init_deterministic_inference_config()
 
+        # Init speculative-verify-only server (must come before request dispatcher
+        # init so the new request types can be registered).
+        self.spec_verify_server = None
+        if getattr(self.server_args, "enable_spec_verify_server", False):
+            from sglang.srt.spec_verify_server import SpecVerifyServer
+
+            self.spec_verify_server = SpecVerifyServer(self)
+
         # Init request dispatcher
         self.init_request_dispatcher()
 
@@ -1417,6 +1425,21 @@ class Scheduler(
             ]
         )
 
+        # Speculative-verify-only server entry points.
+        if self.spec_verify_server is not None:
+            from sglang.srt.managers.io_struct import (
+                SpecFinishReqInput,
+                SpecInitReqInput,
+                SpecVerifyReqInput,
+            )
+
+            svs = self.spec_verify_server
+            mapping = self._request_dispatcher._mapping
+            mapping[SpecInitReqInput] = svs.handle_init
+            mapping[SpecVerifyReqInput] = svs.handle_verify
+            mapping[SpecFinishReqInput] = svs.handle_finish
+            self._request_dispatcher._mro_cache.clear()
+
     def _abort_on_running_timeout(self):
         # NOTE: this should be called before a batch is launched,
         # as current spec-v1 still filters batch inside verify stage.
@@ -1466,6 +1489,20 @@ class Scheduler(
             dispatch_event_loop(self)
 
     @DynamicGradMode()
+    def event_loop_spec_verify_server(self):
+        """A dedicated loop for the speculative-verify-only server.
+
+        Handles SpecInit/SpecVerify/SpecFinish requests; does not run normal
+        generation. Each tick: drain incoming requests via the dispatcher
+        (which queues them on `spec_verify_server`), then run the spec server's
+        per-tick batched processing (prefill batch + verify batch).
+        """
+        assert self.spec_verify_server is not None
+        while True:
+            recv_reqs = self.recv_requests()
+            self.process_input_requests(recv_reqs)
+            self.spec_verify_server.run_tick()
+
     def event_loop_normal(self):
         """A normal scheduler loop."""
         while True:
@@ -3757,6 +3794,10 @@ class SenderWrapper:
 def dispatch_event_loop(scheduler: Scheduler):
     # Dispatch to the appropriate event loop based on the disaggregation mode
     server_args = scheduler.server_args
+    # Speculative-verify-only server takes precedence over all other loops.
+    if getattr(server_args, "enable_spec_verify_server", False):
+        scheduler.event_loop_spec_verify_server()
+        return
     disaggregation_mode: DisaggregationMode = scheduler.disaggregation_mode
     if disaggregation_mode == DisaggregationMode.NULL:
         if scheduler.enable_pdmux:

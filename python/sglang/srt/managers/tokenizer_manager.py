@@ -374,6 +374,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Session
         self.session_futures = {}  # session_id -> asyncio event
 
+        # Speculative-verify-only server: rid -> asyncio.Future awaiting the
+        # response. One outstanding op per rid at a time; concurrent ops on
+        # the same rid are unsupported in this PoC.
+        self.spec_verify_futures = {}
+
         # Subprocess liveness watchdog — set by Engine or http_server after construction
         self._subprocess_watchdog = None
 
@@ -489,6 +494,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         )
 
     def init_request_dispatcher(self):
+        from sglang.srt.managers.io_struct import (
+            SpecFinishReqOutput,
+            SpecInitReqOutput,
+            SpecVerifyReqOutput,
+        )
+
         self._result_dispatcher = TypeBasedDispatcher(
             [
                 (AbortReq, self._handle_abort_req),
@@ -501,6 +512,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 # For handling case when scheduler skips detokenizer and forwards back to the tokenizer manager, we ignore it.
                 (HealthCheckOutput, lambda x: None),
                 (ActiveRanksOutput, self.update_active_ranks),
+                (SpecInitReqOutput, self._handle_spec_verify_output),
+                (SpecVerifyReqOutput, self._handle_spec_verify_output),
+                (SpecFinishReqOutput, self._handle_spec_verify_output),
             ]
         )
         self.init_communicators(self.server_args)
@@ -2394,6 +2408,23 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def update_active_ranks(self, ranks: ActiveRanksOutput):
         self.send_to_scheduler.send_pyobj(ranks)
+
+    def _handle_spec_verify_output(self, recv_obj):
+        """Common handler for SpecInit/SpecVerify/SpecFinish responses.
+
+        All three have a `rid` field; we resolve the awaiting future on it.
+        """
+        rid = getattr(recv_obj, "rid", None) or ""
+        future = self.spec_verify_futures.get(rid)
+        if future is None:
+            logger.warning(
+                "Spec verify response arrived but no waiter (rid=%s, type=%s)",
+                rid,
+                type(recv_obj).__name__,
+            )
+            return
+        if not future.done():
+            future.set_result(recv_obj)
 
     def _handle_open_session_req_output(self, recv_obj):
         future = self.session_futures.get(recv_obj.session_id)

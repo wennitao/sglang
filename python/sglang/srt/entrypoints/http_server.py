@@ -134,6 +134,9 @@ from sglang.srt.managers.io_struct import (
     SeparateReasoningReqInput,
     SetInternalStateReq,
     SlowDownReqInput,
+    SpecFinishReqInput,
+    SpecInitReqInput,
+    SpecVerifyReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
     UpdateWeightsFromDistributedReqInput,
@@ -1387,6 +1390,39 @@ async def close_session(obj: CloseSessionReqInput, request: Request):
     try:
         await _global_state.tokenizer_manager.close_session(obj, request)
         return Response(status_code=200)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+# ===== Speculative-verify-only server endpoints =====
+# Active when the server is launched with --enable-spec-verify-server.
+
+
+@app.post("/spec_init")
+async def spec_init(obj: SpecInitReqInput, request: Request):
+    """Run prefill on a prompt and hold its KV cache for subsequent verify
+    calls. Returns a request id and the first sampled bonus token."""
+    try:
+        return await _global_state.tokenizer_manager.spec_init(obj, request)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+@app.post("/spec_verify")
+async def spec_verify(obj: SpecVerifyReqInput, request: Request):
+    """Verify K externally-generated draft tokens against the held request.
+    Returns the accepted prefix and a new bonus token."""
+    try:
+        return await _global_state.tokenizer_manager.spec_verify(obj, request)
+    except Exception as e:
+        return _create_error_response(e)
+
+
+@app.post("/spec_finish")
+async def spec_finish(obj: SpecFinishReqInput, request: Request):
+    """Free the held request's KV cache."""
+    try:
+        return await _global_state.tokenizer_manager.spec_finish(obj, request)
     except Exception as e:
         return _create_error_response(e)
 

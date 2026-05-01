@@ -877,6 +877,69 @@ class TokenizerControlMixin:
     ):
         await self.send_to_scheduler.send_pyobj(obj)
 
+    # ----- Speculative-verify-only server -----
+
+    async def _spec_send_and_wait(
+        self: TokenizerManager,
+        obj,
+        rid: str,
+        request: Optional[fastapi.Request] = None,
+    ):
+        """Send a Spec*ReqInput to the scheduler and await the response.
+
+        One outstanding op per rid at a time. If the same rid is called
+        concurrently, the second call replaces the first's future.
+        """
+        self.auto_create_handle_loop()
+        future = asyncio.Future()
+        self.spec_verify_futures[rid] = future
+        self.send_to_scheduler.send_pyobj(obj)
+        try:
+            return await future
+        finally:
+            # Only clear if this is still our future (avoid clobbering a
+            # subsequent op's future that overwrote ours).
+            if self.spec_verify_futures.get(rid) is future:
+                self.spec_verify_futures.pop(rid, None)
+
+    async def spec_init(
+        self: TokenizerManager,
+        obj: "SpecInitReqInput",
+        request: Optional[fastapi.Request] = None,
+    ):
+        if not obj.rid:
+            obj.rid = uuid.uuid4().hex
+        # If text is provided but not input_ids, tokenize here.
+        if obj.input_ids is None and obj.text is not None and self.tokenizer is not None:
+            obj.input_ids = self.tokenizer.encode(obj.text)
+        return await self._spec_send_and_wait(obj, obj.rid, request)
+
+    async def spec_verify(
+        self: TokenizerManager,
+        obj: "SpecVerifyReqInput",
+        request: Optional[fastapi.Request] = None,
+    ):
+        if not obj.rid:
+            from sglang.srt.managers.io_struct import SpecVerifyReqOutput
+
+            return SpecVerifyReqOutput(
+                rid="", success=False, error="rid is required"
+            )
+        return await self._spec_send_and_wait(obj, obj.rid, request)
+
+    async def spec_finish(
+        self: TokenizerManager,
+        obj: "SpecFinishReqInput",
+        request: Optional[fastapi.Request] = None,
+    ):
+        if not obj.rid:
+            from sglang.srt.managers.io_struct import SpecFinishReqOutput
+
+            return SpecFinishReqOutput(
+                rid="", success=False, error="rid is required"
+            )
+        return await self._spec_send_and_wait(obj, obj.rid, request)
+
     def _update_weight_version_if_provided(
         self: TokenizerManager, weight_version: Optional[str]
     ) -> None:

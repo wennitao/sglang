@@ -1626,6 +1626,57 @@ class SlowDownReqOutput(BaseReq):
     pass
 
 
+# Speculative-verify server: a dedicated mode where the server only runs
+# the target-model verify path. Edge devices produce drafts locally and
+# send them here for verification. See `srt/spec_verify_server.py`.
+@dataclass
+class SpecInitReqInput(BaseReq):
+    # Either text (will be tokenized) or pre-tokenized input_ids.
+    text: Optional[str] = None
+    input_ids: Optional[List[int]] = None
+    # Sampling for the bonus token (greedy by default).
+    sampling_params: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class SpecInitReqOutput(BaseReq):
+    success: bool = False
+    first_token_id: int = -1
+    prompt_len: int = 0
+    error: Optional[str] = None
+
+
+@dataclass
+class SpecVerifyReqInput(BaseReq):
+    # K draft token ids produced by the edge's draft model.
+    draft_token_ids: List[int] = field(default_factory=list)
+    # Full per-position draft distributions, shape (K, vocab_size). Used for
+    # strict rejection sampling and (p - q)_+ resampling on rejection.
+    draft_distributions: Optional[List[List[float]]] = None
+
+
+@dataclass
+class SpecVerifyReqOutput(BaseReq):
+    success: bool = False
+    # Prefix of draft tokens that were accepted (length 0..K).
+    accepted_token_ids: List[int] = field(default_factory=list)
+    # Bonus token from rejection sampling (or final logit if all accepted).
+    next_token_id: int = -1
+    finished: bool = False
+    error: Optional[str] = None
+
+
+@dataclass
+class SpecFinishReqInput(BaseReq):
+    pass
+
+
+@dataclass
+class SpecFinishReqOutput(BaseReq):
+    success: bool = False
+    error: Optional[str] = None
+
+
 @dataclass
 class AbortReq(BaseReq):
     # Whether to abort all requests
