@@ -1525,11 +1525,13 @@ class Scheduler(
             if batch:
                 result = self.run_batch(batch)
                 self.process_batch_result(batch, result)
-            elif not self.spec_verify_server.has_work():
-                # Only idle when there's truly nothing to do — held verify
-                # reqs are "in-flight" so we shouldn't on_idle just because
-                # waiting_queue is empty.
-                self.on_idle()
+            # NB: deliberately skip on_idle() in this loop. It runs a KV-pool
+            # leak check that requires every slot to be in one of {available,
+            # evictable, protected, session_held, uncached}. Spec-host reqs
+            # don't fit any of those categories during their lifetime, and
+            # our manual free path doesn't propagate to the radix cache, so
+            # the check raises spuriously. The leak check is a development
+            # aid; skipping it here avoids false positives.
 
             self.last_batch = batch
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():

@@ -269,6 +269,8 @@ This is **architectural overhead of the current implementation**, not a fundamen
 | `SamplingBatchInfo.from_schedule_batch() got an unexpected keyword argument 'enable_overlap_schedule'` | Wrong call signature | It's `from_schedule_batch(batch, vocab_size)` — positional only |
 | CUDA illegal memory access on bs > 1 (worked for bs=1) | Called `prepare_for_extend` and overrode `forward_mode` after; `seq_lens` ended up being post-extend instead of prefix | Skip `prepare_for_extend`. Build batch fields manually + call `DFlashVerifyInput.prepare_for_verify` directly. |
 | Server response varies in `http_worker_ipc` per call | Normal — `tokenizer_worker_num > 1` round-robins requests across workers | Only the listen port matters to clients |
+| `pool memory leak detected!` from `on_idle` while held reqs exist | Pool accounting expects every slot in `{available, evictable, protected, session_held, uncached}`; spec-host reqs don't appear in any of those | We deliberately skip `on_idle` in `event_loop_spec_verify_server`. Real fix would require integrating held-req lifecycle with the radix cache (call `cache_finished_req`-style release when freeing). |
+| `available + evictable > total` after `/spec_finish` | `_free_held` returns slots to the allocator but doesn't notify the radix cache, which still tracks them as evictable → double-counted | Same workaround as above; same proper fix needed |
 
 ## Known PoC limitations
 
