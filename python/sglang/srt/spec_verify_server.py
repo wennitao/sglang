@@ -27,6 +27,7 @@ model is not invoked.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
@@ -170,17 +171,38 @@ class SpecVerifyServer:
     def _run_init_batch(self, inits: List[SpecInitReqInput]):
         # Run each prefill independently. Batched prefill is possible but adds
         # complexity; concurrent inits across edges are rare so this is fine.
+        t0 = time.perf_counter()
+        n_ok = 0
+        n_prompt_tokens = 0
         for init in inits:
             try:
-                self._run_single_init(init)
+                prompt_len = self._run_single_init(init)
+                n_ok += 1
+                n_prompt_tokens += prompt_len
             except Exception as e:
                 logger.exception("spec_init failed for rid=%s", init.rid)
                 self._send(
                     SpecInitReqOutput(rid=init.rid, success=False, error=str(e)),
                     init,
                 )
+        elapsed = time.perf_counter() - t0
+        if n_ok > 0:
+            logger.info(
+                "SpecInit batch, #new-seq: %d, #prompt-tokens: %d, "
+                "time: %.1fms, input throughput (token/s): %.1f, "
+                "#held-reqs: %d",
+                n_ok,
+                n_prompt_tokens,
+                elapsed * 1000,
+                n_prompt_tokens / elapsed if elapsed > 0 else 0.0,
+                len(self.held_reqs),
+            )
 
-    def _run_single_init(self, init: SpecInitReqInput):
+    def _run_single_init(self, init: SpecInitReqInput) -> int:
+        """Run prefill for a single /spec_init request.
+
+        Returns the prompt length (number of input tokens) on success.
+        """
         if init.input_ids is not None:
             input_ids = list(init.input_ids)
         elif init.text is not None and self.tokenizer is not None:
@@ -239,6 +261,7 @@ class SpecVerifyServer:
             ),
             init,
         )
+        return len(input_ids)
 
     # ----- Verify -----
 
@@ -359,6 +382,7 @@ class SpecVerifyServer:
         )
 
         # Forward.
+        t_fwd = time.perf_counter()
         mwb = batch.get_model_worker_batch()
         result = self.tp_worker.forward_batch_generation(mwb)
         # In TARGET_VERIFY mode, next_token_logits is shaped (bs * k_plus_1, V):
@@ -366,10 +390,15 @@ class SpecVerifyServer:
         logits = result.logits_output.next_token_logits.view(bs, k_plus_1, -1)
         target_argmax = torch.argmax(logits, dim=-1)  # (bs, k_plus_1)
         target_argmax_cpu = target_argmax.tolist()
+        fwd_elapsed = time.perf_counter() - t_fwd
 
         # out_cache_loc has the K+1 newly-allocated KV slots per req,
         # flattened bs * k_plus_1.
         out_cache_loc = batch.out_cache_loc
+
+        # Aggregate stats for the per-batch log line.
+        total_accepted = 0
+        total_committed = 0  # pending + accepted, summed across reqs
 
         for i, (v, held) in enumerate(items):
             d_tokens = list(v.draft_token_ids)
@@ -403,6 +432,9 @@ class SpecVerifyServer:
             held.kv_len += keep
             held.pending_token = bonus_token
 
+            total_accepted += accepted
+            total_committed += keep  # pending + accepted_drafts
+
             self._send(
                 SpecVerifyReqOutput(
                     rid=v.rid,
@@ -413,6 +445,32 @@ class SpecVerifyServer:
                 ),
                 v,
             )
+
+        total_drafts = bs * K
+        accept_rate = total_accepted / total_drafts if total_drafts else 0.0
+        accept_len = total_committed / bs  # avg tokens committed per req
+        gen_throughput = total_committed / fwd_elapsed if fwd_elapsed > 0 else 0.0
+        # Best-effort KV pool usage.
+        token_usage = 0.0
+        try:
+            available = self.token_to_kv_pool_allocator.available_size()
+            total = self.token_to_kv_pool_allocator.size
+            token_usage = 1.0 - (available / total) if total else 0.0
+        except Exception:
+            pass
+        logger.info(
+            "SpecVerify batch, #req: %d, K: %d, accept len: %.2f, "
+            "accept rate: %.2f, fwd time: %.1fms, "
+            "gen throughput (token/s): %.1f, token usage: %.2f, #held-reqs: %d",
+            bs,
+            K,
+            accept_len,
+            accept_rate,
+            fwd_elapsed * 1000,
+            gen_throughput,
+            token_usage,
+            len(self.held_reqs),
+        )
 
     # ----- Cleanup -----
 

@@ -113,7 +113,7 @@ Per request, per round:
 
 ## How to launch the server
 
-The server requires `--speculative-algorithm DFLASH` so the attention backend is initialized for `TARGET_VERIFY`. The bundled draft model is loaded but never invoked. Removing this requirement is a TODO (it'd need bypassing `DraftWorkerClass` initialization while still configuring the attention backend).
+The server requires `--speculative-algorithm DFLASH` so the attention backend is initialized for `TARGET_VERIFY`. The bundled draft model is loaded but never invoked by the verify path. Removing this requirement is a TODO (it'd need bypassing `DraftWorkerClass` initialization while still configuring the attention backend).
 
 ```bash
 python -m sglang.launch_server \
@@ -127,42 +127,136 @@ python -m sglang.launch_server \
 
 `--speculative-num-draft-tokens N` fixes the per-request K to `N - 1`.
 
+### Mixed-workload mode (verify-only + normal /generate on the same server)
+
+The dedicated event loop ([scheduler.py:event_loop_spec_verify_server](../../../python/sglang/srt/managers/scheduler.py)) runs *both* spec-verify endpoints and normal `/generate` requests on the same scheduler tick. Per tick: spec-verify work runs first (low latency for held reqs), then a normal generate batch runs from `waiting_queue`. Both paths share `req_to_token_pool` and the KV allocator. Useful for evaluating contention: e.g., TTFT/TPOT of normal `/generate` while N edges concurrently issue `/spec_verify`.
+
+When `--speculative-algorithm` is enabled, normal `/generate` requests run with **full server-side spec decoding** (draft + verify on the server), so a single server can simultaneously serve "edge devices that bring their own drafts" and "regular clients that don't." There's no separate flag — mixed mode is automatic any time `--enable-spec-verify-server` is set.
+
+Caveats:
+- Held spec reqs hold KV slots until `/spec_finish`. With many concurrent edges, this reduces budget for normal batches → make sure clients call `/spec_finish` eagerly, or wait for the idle-timeout TODO.
+- The watchdog/eviction logic only knows about `running_batch`, not held spec reqs. Memory accounting may be slightly off.
+- Spec-verify forward + normal batch run sequentially within a tick, so spec-verify forwards add to the per-tick latency for normal `/generate`.
+
 ## Tests
 
-Three test scripts live in `test/srt/`:
+Test scripts live in `test/srt/`:
 
 | Script | What it exercises |
 |---|---|
 | [test/srt/test_spec_verify_server_client.py](../../../test/srt/test_spec_verify_server_client.py) | Single-edge wire-protocol smoke test. Sends arbitrary draft tokens (random or echo) — does NOT run a draft model. Use to verify the HTTP path works after changes to request types or serialization. |
 | [test/srt/test_spec_verify_server_with_draft.py](../../../test/srt/test_spec_verify_server_with_draft.py) | One real edge running a real draft model (e.g. Qwen3-1.7B) against the server. End-to-end correctness with realistic accept rates. |
 | [test/srt/test_spec_verify_server_batch.py](../../../test/srt/test_spec_verify_server_batch.py) | N concurrent edges, each with own draft KV state, hitting `/spec_verify` in parallel. Tests server-side batching. |
-| [test/srt/test_spec_verify_server_benchmark.py](../../../test/srt/test_spec_verify_server_benchmark.py) | TTFT / TPOT / throughput comparison between **edge mode** (this server) and **server mode** (vanilla SGLang spec decoding). Edge mode uses a *shared-draft simulation*: one local draft trajectory drives N virtual edges that all send the same drafts to N distinct rids, isolating server batching from local-GPU contention. Fixed-length prompt (default 256 tokens) for apples-to-apples comparison. |
+| [test/srt/test_spec_verify_server_benchmark.py](../../../test/srt/test_spec_verify_server_benchmark.py) | TTFT / TPOT / throughput comparison between **edge mode** (this server, drafts produced by a *separate* SGLang draft server on its own GPU) and **server mode** (vanilla SGLang spec decoding, draft + verify co-located). Per-edge trajectories — each edge tracks its own committed token list and gets its own drafts; the draft server batches all N draft generations per round. Fixed-length prompt (default 256 tokens) for apples-to-apples comparison. |
+| [test/srt/test_spec_verify_server_mixed_sweep.py](../../../test/srt/test_spec_verify_server_mixed_sweep.py) | Mixed-workload sweep against ONE mixed-mode server: varies the split between `/generate` clients (server-side spec decoding) and `/spec_verify` edges (drafts from a separate draft server) and reports each side's TTFT / TPOT independently plus aggregate throughput. Reuses the per-client runners from the benchmark script via `sys.path`. Use to evaluate **contention** when both workload classes share the same target GPU. |
 
 ### Running the benchmark
 
-Same script, two server launches:
+Edge mode needs **two SGLang servers** (target on GPU 0, draft on GPU 1):
 
 ```bash
-# Edge mode (verify-only server)
+# Verify-only target server
 python -m sglang.launch_server --model-path Qwen/Qwen3-8B \
   --enable-spec-verify-server --speculative-algorithm DFLASH \
   --speculative-draft-model-path Qwen/Qwen3-1.7B \
-  --speculative-num-draft-tokens 16 --port 30000
+  --speculative-num-draft-tokens 16 \
+  --base-gpu-id 0 --port 30000
+
+# Draft server (plain /generate; --skip-tokenizer-init removes detok overhead)
+python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
+  --skip-tokenizer-init \
+  --base-gpu-id 1 --port 30001
 
 python test/srt/test_spec_verify_server_benchmark.py --mode edge \
-  --num-clients 8 --num-draft-tokens 16 --max-tokens 256
-
-# Server mode (vanilla spec decoding)
-python -m sglang.launch_server --model-path Qwen/Qwen3-8B \
-  --speculative-algorithm DFLASH \
-  --speculative-draft-model-path Qwen/Qwen3-1.7B \
-  --speculative-num-draft-tokens 16 --port 30000
-
-python test/srt/test_spec_verify_server_benchmark.py --mode server \
-  --num-clients 8 --max-tokens 256
+  --num-clients 4 --num-draft-tokens 16 --max-tokens 256 \
+  --server-url http://127.0.0.1:30000 \
+  --draft-url http://127.0.0.1:30001
 ```
 
-Metrics reported: `TTFT` (median/p95/mean), `TPOT (e2e)`, `TPOT (server)` (edge mode only — server-only step time per token, the apples-to-apples number vs server mode), `Throughput` aggregate and per-client.
+Server mode is one SGLang server with vanilla spec decoding:
+
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen3-8B \
+  --speculative-algorithm STANDALONE \
+  --speculative-draft-model-path Qwen/Qwen3-1.7B \
+  --speculative-num-draft-tokens 16 \
+  --speculative-num-steps 15 --speculative-eagle-topk 1 \
+  --base-gpu-id 0 --port 30000
+
+python test/srt/test_spec_verify_server_benchmark.py --mode server \
+  --num-clients 4 --max-tokens 256
+```
+
+Metrics reported per round per edge:
+- `TTFT` — `/spec_init` round-trip (edge) or first streamed token (server)
+- `TPOT (e2e)` — total wall-clock per token
+- `TPOT (server)` — verify-only time per token (edge mode only)
+- `TPOT (draft)` — draft-only time per token (edge mode only)
+- `Step (server fwd)` — raw verify forward duration per round
+- `Step (draft gen)` — raw draft generation duration per round
+- `Throughput` aggregate and per-client
+- `Avg tok/step` — average tokens committed per round (= 1 + accepted)
+
+### Running the mixed sweep
+
+Same target server as the benchmark (with `--enable-spec-verify-server` + a spec algo — mixed mode is automatic), plus the draft server for edges:
+
+```bash
+python test/srt/test_spec_verify_server_mixed_sweep.py \
+  --splits 4,0 3,1 2,2 1,3 0,4 \
+  --num-draft-tokens 16 --max-tokens 256 \
+  --server-url http://127.0.0.1:30000 \
+  --draft-url  http://127.0.0.1:30001
+```
+
+For each `(n_server, n_edge)` pair, the script runs both client populations in parallel against the same target server and prints a table:
+
+```
+split   |  SERVER (/generate)                                  |  EDGE   (/spec_verify)                                |  agg
+ns,ne   |  ok/N    TTFT m/p95 ms     TPOT m/p95 ms  tput/s     |  ok/N    TTFT m/p95 ms     TPOT m/p95 ms  tput/s     |  tput/s
+ 4,0    |  ...
+ 3,1    |  ...                                                  |  ...
+ ...
+```
+
+What to look at:
+- How does `/generate` TTFT/TPOT degrade as `n_edge` grows? (contention from verify forwards within the same tick)
+- How does `/spec_verify` TTFT/TPOT degrade as `n_server` grows? (server batches steal GPU time from verify)
+- Where is aggregate throughput maximized? Pure `/generate` (4,0) is the highest-throughput single-side baseline; if mixed splits beat it, the workloads complement each other.
+
+Custom splits via `--splits`:
+- Cross-product across totals: `--splits 1,0 0,1 2,0 1,1 0,2 4,0 2,2 0,4 8,0 4,4 0,8`
+- Hold one side fixed, scan the other: `--splits 4,0 4,1 4,2 4,4 4,8`
+
+## Performance characteristics
+
+Empirical comparison on 1× node, 2× GPUs, target Qwen3-8B + draft Qwen3-1.7B, N=4 concurrent clients, K=15:
+
+| Metric (median) | Edge mode | Server mode | Ratio |
+|---|---|---|---|
+| TPOT (e2e) | ~22 ms | ~6 ms | **~3.5×** |
+| Throughput (aggregate) | ~230 tok/s | ~730 tok/s | ~3.2× |
+| Avg tok/step | ~4.0 | ~5.0 | 0.8× |
+| Step (server fwd) | ~19 ms | — | — |
+| Step (draft gen) | ~44 ms | — | — |
+
+**Where the gap goes:** the dominant cost is **per-decode scheduler ticks on the draft server**, not HTTP, not GPU contention, not the in-process Engine. A vanilla `/generate` with `max_new_tokens=K` runs as **K separate scheduler ticks** internally; vanilla spec decoding runs all K draft decodes in **one tick** as part of the spec-decode iteration. With K=15 that's ~14 extra dispatch cycles per round (~15-30 ms), which closely matches the observed gap.
+
+This is **architectural overhead of the current implementation**, not a fundamental limit of the distributed-draft idea. Closing it would need either:
+- A custom "draft-only" endpoint that runs K decodes per scheduler tick (mirrors the verify-only-server work, similar effort)
+- Pipelining draft and verify across rounds so the K-tick cost overlaps with the verify forward
+- Recognizing that in real deployments the alternative isn't "co-located spec decoding" — it's "no spec decoding on server" (because the server is offering verification-as-a-service to many edges that *can't* fit the target). Against that baseline, edge mode wins.
+
+**Things that did NOT help:**
+- Switching from in-process `sgl.Engine` to a separate SGLang draft server (~no change)
+- HTTP keep-alive via `requests.Session()` (~no change)
+- Per-edge trajectories vs shared-draft simulation (fixes correctness, not throughput)
+
+**Things that did help:**
+- `--skip-tokenizer-init` on the draft server (saves a few ms)
+- Putting draft on its own GPU (eliminates target-vs-draft memory contention; modest)
+
+**Variance / non-determinism note:** server batch size affects FP reduction order in CUDA, which can flip `argmax` in close calls and shift `Avg tok/step` slightly across runs. For accept-rate measurements use `--enable-deterministic-inference` on the server (slower but stable).
 
 ## Common errors / debugging
 
@@ -180,13 +274,31 @@ Metrics reported: `TTFT` (median/p95/mean), `TPOT (e2e)`, `TPOT (server)` (edge 
 
 These are in scope for follow-up work; this skill should be updated when they're addressed.
 
+### Performance-related
+
+- **K-decode-as-K-ticks penalty on the draft side** (the dominant cost — see "Performance characteristics" above). A vanilla `/generate` runs each decode as its own scheduler tick; spec decoding runs all K decodes per round in one tick. Closing this needs a custom "draft-only" endpoint with its own tight-loop scheduler — comparable effort to the verify-only-server work.
+- **Sequential draft → verify, no pipelining.** Each round waits for verify before starting the next draft. Pipelining round R+1's draft against round R's verify would roughly halve the per-round latency. Not implemented.
 - **Greedy acceptance only.** Full rejection sampling needs the edge to ship draft probabilities (`SpecVerifyReqInput.draft_distributions` field exists but is unused). The acceptance kernel needs to be replaced with one that takes `(target_logits, draft_distributions, draft_token_ids)`.
+- **DFlash verify only.** Verify-server uses `DFlashVerifyInput` (flat block, custom_mask). Adding STANDALONE/EAGLE-chain support (so both modes use the same verify kernel) is non-trivial — it requires building `EagleVerifyInput` with correctly-shaped `retrieve_*` tree-traversal indices for a degenerate single-chain. Empirically, expected impact is small (~5-10% TPOT) given the K-tick draft cost dominates.
+
+### Operational
+
 - **`--speculative-algorithm DFLASH` is required** to load the attention backend's TARGET_VERIFY paths. The actual DFlash draft model is wasted memory. Removing this would require initializing the spec attention backend without instantiating `DraftWorkerClass`.
 - **No idle-timeout / KV GC.** Disconnected edges leak KV until `/spec_finish` is called.
 - **One outstanding op per rid.** Concurrent `/spec_verify` calls on the same rid in `tokenizer_control_mixin._spec_send_and_wait` will clobber each other's future. Document or enforce.
 - **Single-tokenizer assumption.** `/spec_init` accepts `text` only when `tokenizer_manager.tokenizer is not None`. With `--skip-tokenizer-init`, callers must send `input_ids`.
 - **No support for batched `/spec_init`** in [SpecVerifyServer._run_init_batch](../../../python/sglang/srt/spec_verify_server.py) — inits are processed one at a time. For high-concurrency edge spin-up this should be a single batched prefill.
 - **EAGLE-style drafting on the edge needs hidden-state return.** If you ever want the edge to run EAGLE rather than a plain LM, `/spec_verify` would need to ship the last-token hidden state back, mirroring what `disagg_prefill` does (see [disaggregation/prefill.py:530](../../../python/sglang/srt/disaggregation/prefill.py#L530)).
+
+## Investigation history (lessons learned)
+
+Things that **looked** promising but turned out to make little or no difference:
+
+- Switching the local draft from in-process `sgl.Engine` to a separate SGLang draft server (~no change). Suggested per-call dispatch overhead was actually scheduler-tick overhead inside the engine itself.
+- HTTP keep-alive via `requests.Session()` (~no change; localhost RTT is sub-ms).
+- Per-edge trajectories vs shared-draft simulation (fixed correctness — accept rates were diverging across edges due to FP non-determinism with N>1 — but didn't change throughput).
+
+The investigation took several iterations of "find the bottleneck → fix it → measure → still gap → next bottleneck." The final identified cost (K decode ticks per round on the draft side) is **architectural** — it's the price of using a generation API for what spec decoding does in one scheduler iteration. This is documented in "Performance characteristics" so future investigators can skip the initial dead-ends.
 
 ## Where to read for context
 

@@ -1490,18 +1490,50 @@ class Scheduler(
 
     @DynamicGradMode()
     def event_loop_spec_verify_server(self):
-        """A dedicated loop for the speculative-verify-only server.
+        """Mixed-workload loop for the speculative-verify-only server.
 
-        Handles SpecInit/SpecVerify/SpecFinish requests; does not run normal
-        generation. Each tick: drain incoming requests via the dispatcher
-        (which queues them on `spec_verify_server`), then run the spec server's
-        per-tick batched processing (prefill batch + verify batch).
+        Handles BOTH SpecInit/SpecVerify/SpecFinish endpoints AND normal
+        /generate requests in the same scheduler. When `--speculative-algorithm`
+        is set, normal /generate requests run with full server-side spec
+        decoding (draft + verify), while /spec_verify endpoints serve edges
+        whose drafts are produced externally. Each tick:
+          1. Drain incoming requests; the dispatcher routes spec-verify
+             requests onto `spec_verify_server` queues and normal requests
+             onto the scheduler's `waiting_queue`.
+          2. Process spec-verify work first (low latency for held reqs).
+          3. Run a normal generation batch from `waiting_queue`, if any.
+
+        Both paths share `req_to_token_pool` and `token_to_kv_pool_allocator`.
+        Held spec reqs hold KV slots until /spec_finish; if many edges hold
+        state at once they reduce the budget available for normal /generate
+        batches. Add `/spec_finish` calls eagerly from edge clients.
         """
         assert self.spec_verify_server is not None
         while True:
             recv_reqs = self.recv_requests()
             self.process_input_requests(recv_reqs)
+            if self._engine_paused:
+                self.cancel_bubble_timer()
+                continue
+
+            # 1) Spec-verify work (held req prefill + verify forward).
             self.spec_verify_server.run_tick()
+
+            # 2) Normal /generate batch, if any.
+            batch = self.get_next_batch_to_run()
+            self.cur_batch = batch
+            if batch:
+                result = self.run_batch(batch)
+                self.process_batch_result(batch, result)
+            elif not self.spec_verify_server.has_work():
+                # Only idle when there's truly nothing to do — held verify
+                # reqs are "in-flight" so we shouldn't on_idle just because
+                # waiting_queue is empty.
+                self.on_idle()
+
+            self.last_batch = batch
+            if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
+                self.self_check_during_busy()
 
     def event_loop_normal(self):
         """A normal scheduler loop."""

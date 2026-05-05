@@ -1,44 +1,49 @@
 """Benchmark TTFT / TPOT / throughput for two configurations:
 
-  --mode edge    Many edge devices generate drafts locally and call the
-                 spec-verify-only server (this codebase's new feature).
-                 Server runs only target-model prefill + verify.
+  --mode edge    Many edge devices generate drafts on a SEPARATE SGLang
+                 draft server (own GPU, full optimized inference) and call
+                 the spec-verify-only target server. Two SGLang servers
+                 total — one verify, one draft.
 
-  --mode server  Vanilla SGLang server runs everything (draft + verify).
-                 Clients hit /generate with streaming; spec decoding happens
-                 entirely server-side.
+  --mode server  Vanilla SGLang server runs everything (draft + verify) in
+                 one process via spec decoding. Clients hit /generate.
 
-Both modes use the same target model and same draft model and the same set of
-concurrent clients, so the comparison is apples-to-apples on what matters:
-TTFT, per-token latency, and aggregate throughput as observed by the user.
+Both modes use the same target model and same draft model and the same set
+of concurrent clients, so the comparison is apples-to-apples on what
+matters: TTFT, per-token latency, and aggregate throughput as observed by
+the user.
 
-Caveat: in edge mode this script runs ALL clients' draft models on a single
-local GPU (with a lock), serializing draft work. That artificially inflates
-client-side latency at high --num-clients. For a fair comparison against
-server mode, look at the per-step server time we also report (`server-only
-TPOT`), which excludes local draft overhead.
+Usage (start servers FIRST, then run this script).
 
-Usage (run server in the right mode FIRST, then run this script).
-
-    # Edge mode — server launched as spec-verify-only:
+    # ----- Edge mode -----
+    # Verify-only target server on GPU 0:
     python -m sglang.launch_server \
         --model-path Qwen/Qwen3-8B \
         --enable-spec-verify-server \
         --speculative-algorithm DFLASH \
         --speculative-draft-model-path Qwen/Qwen3-1.7B \
         --speculative-num-draft-tokens 16 \
-        --port 30000
+        --base-gpu-id 0 --port 30000
+
+    # Draft server on GPU 1:
+    python -m sglang.launch_server \
+        --model-path Qwen/Qwen3-1.7B \
+        --base-gpu-id 1 --port 30001
 
     python test/srt/test_spec_verify_server_benchmark.py --mode edge \
-        --num-clients 4 --num-draft-tokens 16
+        --num-clients 4 --num-draft-tokens 16 \
+        --server-url http://127.0.0.1:30000 \
+        --draft-url  http://127.0.0.1:30001
 
-    # Server mode — vanilla SGLang with spec decoding:
+    # ----- Server mode (vanilla SGLang spec decoding) -----
     python -m sglang.launch_server \
         --model-path Qwen/Qwen3-8B \
-        --speculative-algorithm DFLASH \
+        --speculative-algorithm STANDALONE \
         --speculative-draft-model-path Qwen/Qwen3-1.7B \
         --speculative-num-draft-tokens 16 \
-        --port 30000
+        --speculative-num-steps 15 \
+        --speculative-eagle-topk 1 \
+        --base-gpu-id 0 --port 30000
 
     python test/srt/test_spec_verify_server_benchmark.py --mode server \
         --num-clients 4
@@ -53,8 +58,7 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 import requests
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoTokenizer
 
 
 # Long base text used to build a fixed-length prompt. We tokenize this and
@@ -111,6 +115,11 @@ class ClientMetrics:
     # streaming server mode where each token ticks from the model directly).
     server_step_times: List[float] = field(default_factory=list)
     server_step_tokens: List[int] = field(default_factory=list)
+    # Edge-mode-only: local draft generation time per round (one entry per
+    # /spec_verify call, shared across clients in the shared-draft sim since
+    # one draft trajectory drives them all). Lets us split TPOT into draft
+    # vs verify components and compare server-mode end-to-end.
+    draft_step_times: List[float] = field(default_factory=list)
     # End-to-end inter-token time, averaged inside a step (call) by
     # dividing the step duration by tokens emitted in that step.
     inter_token_times: List[float] = field(default_factory=list)
@@ -146,6 +155,7 @@ def aggregate_and_print(metrics: List[ClientMetrics], label: str):
     iters = [t for m in succ for t in m.inter_token_times]
     server_times = [t for m in succ for t in m.server_step_times]
     server_tokens = [n for m in succ for n in m.server_step_tokens]
+    draft_times = [t for m in succ for t in m.draft_step_times]
 
     total_tokens = sum(m.total_tokens for m in succ)
     wall = max(m.end_time for m in succ) - min(m.start_time for m in succ)
@@ -159,24 +169,40 @@ def aggregate_and_print(metrics: List[ClientMetrics], label: str):
             f"mean={statistics.mean(xs)*1000:7.1f}ms"
         )
 
+    # Per-token versions of each step component.
     server_per_token = []
     if server_times and server_tokens:
         for st, n in zip(server_times, server_tokens):
             if n > 0:
                 server_per_token.append(st / n)
+    draft_per_token = []
+    if draft_times and server_tokens:
+        # In edge mode draft_times and server_tokens have one entry per
+        # round per client; pair them up.
+        for st, n in zip(draft_times, server_tokens):
+            if n > 0:
+                draft_per_token.append(st / n)
 
-    print(f"TTFT          : {fmt_s(ttfts)}")
-    print(f"TPOT (e2e)    : {fmt_s(iters)}")
+    print(f"TTFT             : {fmt_s(ttfts)}")
+    print(f"TPOT (e2e)       : {fmt_s(iters)}")
     if server_per_token:
-        print(f"TPOT (server) : {fmt_s(server_per_token)}")
+        print(f"TPOT (server)    : {fmt_s(server_per_token)}")
+    if draft_per_token:
+        print(f"TPOT (draft)     : {fmt_s(draft_per_token)}")
+    if server_times:
+        print(f"Step (server fwd): {fmt_s(server_times)}")
+    if draft_times:
+        # In shared-draft sim, this is the single local draft trajectory's
+        # cost per round (replicated across clients in the list).
+        print(f"Step (draft gen) : {fmt_s(draft_times)}")
     print(
-        f"Throughput    : {total_tokens/wall:7.1f} tok/s aggregate, "
+        f"Throughput       : {total_tokens/wall:7.1f} tok/s aggregate, "
         f"{total_tokens/wall/n_ok:6.1f} tok/s per client"
     )
-    print(f"Total tokens  : {total_tokens}  wall={wall:.2f}s")
+    print(f"Total tokens     : {total_tokens}  wall={wall:.2f}s")
     if server_tokens:
         avg_per_step = sum(server_tokens) / len(server_tokens)
-        print(f"Avg tok/step  : {avg_per_step:.2f}")
+        print(f"Avg tok/step     : {avg_per_step:.2f}")
 
 
 # ---------------------------------------------------------------------------
@@ -184,42 +210,60 @@ def aggregate_and_print(metrics: List[ClientMetrics], label: str):
 # ---------------------------------------------------------------------------
 
 
-def crop_kv(past_kv, target_len: int):
-    if hasattr(past_kv, "crop"):
-        past_kv.crop(target_len)
-        return past_kv
-    return tuple(
-        (
-            k[..., :target_len, :].contiguous(),
-            v[..., :target_len, :].contiguous(),
-        )
-        for k, v in past_kv
-    )
+def _draft_generate_http(
+    draft_url: str, batched_input_ids: List[List[int]], K: int
+) -> List[List[int]]:
+    """Ask a remote SGLang draft server for K greedy tokens per input.
+
+    One batched HTTP call. Each input gets its own list of K output ids back.
+    """
+    payload = {
+        "input_ids": batched_input_ids,
+        "sampling_params": {
+            "temperature": 0.0,
+            "max_new_tokens": K,
+            "ignore_eos": True,
+        },
+    }
+    r = requests.post(f"{draft_url}/generate", json=payload, timeout=180)
+    r.raise_for_status()
+    out = r.json()
+    if isinstance(out, dict):
+        out = [out]
+    drafts: List[List[int]] = []
+    for entry in out:
+        ids = list(entry.get("output_ids") or [])
+        if len(ids) < K:
+            # Pad to K with zeros if the server returned fewer (shouldn't
+            # happen with ignore_eos=True). Better to log and continue than
+            # crash the whole round.
+            ids = ids + [0] * (K - len(ids))
+        drafts.append(ids[:K])
+    return drafts
 
 
 def run_edge_shared_simulation(
     server_url: str,
-    model,
+    draft_url: str,
     tokenizer,
-    device: str,
     prompt_ids: list,
     K: int,
     max_tokens: int,
     num_clients: int,
 ) -> List[ClientMetrics]:
-    """Shared-draft simulation of N edges hitting the same server.
+    """N independent edge trajectories driven by a separate draft server.
 
-    Real edges would each have their own GPU drafting independently; we
-    approximate that by running ONE draft trajectory locally and replicating
-    its drafts to N concurrent /spec_verify requests against N distinct rids
-    on the server. This isolates the server's batching/throughput from any
-    local-GPU contention. Per-round flow:
+    Each edge has its own `committed` token history. Per round we send one
+    batched /generate call to a separate SGLang draft server (running on its
+    own GPU), then fire N /spec_verify calls to the verify server in
+    parallel.
 
-      1. Generate K drafts once with the local draft model.
-      2. Fire N /spec_verify requests in parallel, one per rid.
-      3. Wait for all N responses; advance the local draft trajectory based
-         on edge 0's response (with greedy + identical inputs all responses
-         should match).
+    Why a separate server (not in-process sgl.Engine): the Engine API has
+    per-call dispatch overhead (TokenizerManager + asyncio + scheduler tick)
+    that doesn't exist when the draft is part of the server-mode tight loop.
+    Running the draft as a full SGLang server amortizes dispatch over a
+    persistent scheduler tick, mimicking what real edge devices would do
+    with a local optimized runtime.
     """
     metrics = [ClientMetrics() for _ in range(num_clients)]
     rids: List[Optional[str]] = [None] * num_clients
@@ -274,112 +318,95 @@ def run_edge_shared_simulation(
             m.end_time = time.time()
         return metrics
 
-    # ---- Phase 2: local draft prefill (once, shared by all virtual edges) ----
-    with torch.inference_mode():
-        out = model(torch.tensor([prompt_ids], device=device), use_cache=True)
-        past = out.past_key_values
-    draft_committed = len(prompt_ids)
-    bonus = first_token
+    # ---- Phase 2: per-edge trajectory state ----
+    # Each edge has its own committed token list (everything generated so
+    # far, excluding the prompt). After /spec_init, each edge's committed
+    # list starts with its own first_token (these will be identical across
+    # edges with greedy + same prompt + deterministic prefill, but tracking
+    # per-edge keeps us correct if they ever diverge).
+    committed_per_edge: List[List[int]] = [None] * num_clients  # type: ignore
+    eos_per_edge: List[bool] = [False] * num_clients
+    for i, (_dur, r) in enumerate(init_results):
+        if r.get("success"):
+            committed_per_edge[i] = [r["first_token_id"]]
+
     last_token_time = time.time()
+    eos_token_id = tokenizer.eos_token_id
+
+    def is_active(i: int) -> bool:
+        return (
+            metrics[i].error is None
+            and not eos_per_edge[i]
+            and metrics[i].total_tokens < max_tokens
+            and committed_per_edge[i] is not None
+        )
 
     # ---- Phase 3: round loop ----
-    def alive_count() -> int:
-        return sum(1 for m in metrics if m.error is None)
+    while any(is_active(i) for i in range(num_clients)):
+        active_idx = [i for i in range(num_clients) if is_active(i)]
 
-    def min_tokens() -> int:
-        ts = [m.total_tokens for m in metrics if m.error is None]
-        return min(ts) if ts else max_tokens
+        # 3a. Batched draft generation: one /generate call to the remote
+        # draft server. Each input is (prompt + committed[i]); the draft
+        # server's radix cache shares prefix overlap across edges and rounds.
+        batched_inputs = [
+            list(prompt_ids) + committed_per_edge[i] for i in active_idx
+        ]
+        t_draft = time.time()
+        per_edge_drafts = _draft_generate_http(draft_url, batched_inputs, K)
+        draft_dur = time.time() - t_draft
 
-    while min_tokens() < max_tokens and alive_count() > 0:
-        d_start = draft_committed
-
-        # 3a. Local draft generation (one trajectory).
-        with torch.inference_mode():
-            out = model(
-                torch.tensor([[bonus]], device=device),
-                past_key_values=past,
-                use_cache=True,
-            )
-            past = out.past_key_values
-            last_logits = out.logits[:, -1, :]
-            draft_committed = d_start + 1
-
-            drafts: List[int] = []
-            for k in range(K):
-                tok = int(torch.argmax(last_logits).item())
-                drafts.append(tok)
-                if k < K - 1:
-                    out = model(
-                        torch.tensor([[tok]], device=device),
-                        past_key_values=past,
-                        use_cache=True,
-                    )
-                    past = out.past_key_values
-                    last_logits = out.logits[:, -1, :]
-                    draft_committed += 1
-
-        # 3b. Fire N concurrent /spec_verify requests.
+        # 3b. Fire one /spec_verify per active edge in parallel.
         verify_results: List[Optional[tuple]] = [None] * num_clients
 
-        def do_verify(i: int):
-            if metrics[i].error is not None or rids[i] is None:
-                return
+        def do_verify(idx: int, drafts_for_edge: List[int]):
             t0 = time.time()
             try:
                 r = requests.post(
                     f"{server_url}/spec_verify",
-                    json={"rid": rids[i], "draft_token_ids": drafts},
+                    json={
+                        "rid": rids[idx],
+                        "draft_token_ids": drafts_for_edge,
+                    },
                     timeout=120,
                 ).json()
-                verify_results[i] = (time.time() - t0, r)
+                verify_results[idx] = (time.time() - t0, r)
             except Exception as e:
-                verify_results[i] = (None, {"success": False, "error": repr(e)})
+                verify_results[idx] = (None, {"success": False, "error": repr(e)})
 
         vthreads = [
-            threading.Thread(target=do_verify, args=(i,))
-            for i in range(num_clients)
+            threading.Thread(target=do_verify, args=(i, per_edge_drafts[j]))
+            for j, i in enumerate(active_idx)
         ]
         for t in vthreads:
             t.start()
         for t in vthreads:
             t.join()
 
-        # 3c. Aggregate responses; pick one to advance trajectory.
+        # 3c. Apply each edge's response to its OWN committed list.
         now = time.time()
-        primary = None
-        for i, vr in enumerate(verify_results):
+        for j, i in enumerate(active_idx):
+            vr = verify_results[i]
             if vr is None:
                 continue
             dur, r = vr
             if r.get("success"):
                 accepted = r["accepted_token_ids"]
+                new_bonus = r["next_token_id"]
                 n_new = len(accepted) + 1
                 metrics[i].server_step_times.append(dur)
                 metrics[i].server_step_tokens.append(n_new)
+                metrics[i].draft_step_times.append(draft_dur)
                 metrics[i].inter_token_times.append(
                     (now - last_token_time) / n_new
                 )
                 metrics[i].total_tokens += n_new
-                if primary is None:
-                    primary = r
+                committed_per_edge[i].extend(accepted)
+                committed_per_edge[i].append(new_bonus)
+                if eos_token_id is not None and new_bonus == eos_token_id:
+                    eos_per_edge[i] = True
             else:
                 metrics[i].error = f"spec_verify: {r.get('error')}"
         last_token_time = now
-
-        if primary is None:
-            break  # all alive edges errored this round
-
-        accepted = primary["accepted_token_ids"]
-        new_bonus = primary["next_token_id"]
-        past = crop_kv(past, d_start + 1 + len(accepted))
-        draft_committed = d_start + 1 + len(accepted)
-        bonus = new_bonus
-
-        if (
-            tokenizer.eos_token_id is not None
-            and new_bonus == tokenizer.eos_token_id
-        ):
-            break
 
     # ---- Cleanup: parallel /spec_finish ----
     def do_finish(i: int):
@@ -510,11 +537,14 @@ def main():
         help="Edge mode only. Must match server's --speculative-num-draft-tokens.",
     )
     p.add_argument("--max-tokens", type=int, default=128)
-    p.add_argument("--device", default="cuda:0")
     p.add_argument(
-        "--dtype",
-        default="float16",
-        choices=["float16", "bfloat16", "float32"],
+        "--draft-url",
+        default="http://127.0.0.1:30001",
+        help=(
+            "URL of a separate SGLang server running the draft model "
+            "(edge mode). Launch it with --base-gpu-id pointing at a free "
+            "GPU. See the docstring at the top of this script."
+        ),
     )
     p.add_argument(
         "--prompt-tokens",
@@ -550,34 +580,21 @@ def main():
     print(f"[prompt] using {len(prompt_ids)} input tokens (target {args.prompt_tokens})")
 
     if args.mode == "edge":
-        dtype = {
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "float32": torch.float32,
-        }[args.dtype]
         print(
-            f"[edge] loading draft model {args.draft_model} on "
-            f"{args.device} ({args.dtype})"
+            f"[edge] using draft server at {args.draft_url} "
+            f"(launch a separate sglang server there with the draft model)"
         )
         tokenizer = (
             prompt_tokenizer
             if tokenizer_path == args.draft_model
             else AutoTokenizer.from_pretrained(args.draft_model)
         )
-        model = (
-            AutoModelForCausalLM.from_pretrained(
-                args.draft_model, torch_dtype=dtype
-            )
-            .to(args.device)
-            .eval()
-        )
 
         def run_all() -> List[ClientMetrics]:
             return run_edge_shared_simulation(
                 args.server_url,
-                model,
+                args.draft_url,
                 tokenizer,
-                args.device,
                 prompt_ids,
                 K,
                 args.max_tokens,

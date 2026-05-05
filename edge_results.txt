@@ -1,53 +1,41 @@
 ========================================================================
  EDGE   (4/4 clients succeeded)
 ========================================================================
-TTFT          : median=   35.8ms  p95=   53.7ms  mean=   35.8ms
-TPOT (e2e)    : median=   78.7ms  p95=  239.9ms  mean=  110.0ms
-TPOT (server) : median=    6.1ms  p95=   19.7ms  mean=    8.0ms
-Throughput    :    68.6 tok/s aggregate,   17.1 tok/s per client
-Total tokens  : 1048  wall=15.28s
-Avg tok/step  : 4.08
+TTFT             : median=   39.2ms  p95=   56.6ms  mean=   39.0ms
+TPOT (e2e)       : median=   22.2ms  p95=   67.4ms  mean=   30.4ms
+TPOT (server)    : median=    6.2ms  p95=   20.3ms  mean=    8.2ms
+TPOT (draft)     : median=   13.9ms  p95=   44.3ms  mean=   19.7ms
+Step (server fwd): median=   18.8ms  p95=   21.9ms  mean=   17.9ms
+Step (draft gen) : median=   42.6ms  p95=   45.3ms  mean=   43.0ms
+Throughput       :   254.4 tok/s aggregate,   63.6 tok/s per client
+Total tokens     : 1048  wall=4.12s
+Avg tok/step     : 4.28
 
 ========================================================================
  EDGE   (8/8 clients succeeded)
 ========================================================================
-TTFT          : median=   57.6ms  p95=  100.8ms  mean=   59.0ms
-TPOT (e2e)    : median=   44.7ms  p95=  270.7ms  mean=   68.0ms
-TPOT (server) : median=    3.3ms  p95=   17.7ms  mean=    5.0ms
-Throughput    :   271.9 tok/s aggregate,   34.0 tok/s per client
-Total tokens  : 2072  wall=7.62s
-Avg tok/step  : 8.60
-
-========================================================================
- EDGE   (16/16 clients succeeded)
-========================================================================
-TTFT          : median=  110.6ms  p95=  193.1ms  mean=  110.4ms
-TPOT (e2e)    : median=  269.3ms  p95=  291.3ms  mean=  245.7ms
-TPOT (server) : median=   20.5ms  p95=   24.2ms  mean=   19.1ms
-Throughput    :    90.6 tok/s aggregate,    5.7 tok/s per client
-Total tokens  : 5696  wall=62.84s
-Avg tok/step  : 1.53
+TTFT             : median=   59.0ms  p95=  100.8ms  mean=   60.4ms
+TPOT (e2e)       : median=   19.0ms  p95=   77.3ms  mean=   30.8ms
+TPOT (server)    : median=    4.9ms  p95=   21.1ms  mean=    8.9ms
+TPOT (draft)     : median=   11.8ms  p95=   47.8ms  mean=   18.3ms
+Step (server fwd): median=   19.7ms  p95=   23.0ms  mean=   23.3ms
+Step (draft gen) : median=   46.0ms  p95=   48.6ms  mean=   45.8ms
+Throughput       :   427.6 tok/s aggregate,   53.5 tok/s per client
+Total tokens     : 2064  wall=4.83s
+Avg tok/step     : 5.30
 
 ========================================================================
  SERVER   (4/4 clients succeeded)
 ========================================================================
-TTFT          : median=   31.1ms  p95=   36.3ms  mean=   29.7ms
-TPOT (e2e)    : median=    4.2ms  p95=   10.4ms  mean=    5.1ms
-Throughput    :  1833.3 tok/s aggregate,  458.3 tok/s per client
-Total tokens  : 1024  wall=0.56s
+TTFT             : median=   50.4ms  p95=   54.4ms  mean=   46.9ms
+TPOT (e2e)       : median=    6.4ms  p95=   47.7ms  mean=   13.1ms
+Throughput       :   732.2 tok/s aggregate,  183.0 tok/s per client
+Total tokens     : 1024  wall=1.40s
 
 ========================================================================
  SERVER   (8/8 clients succeeded)
 ========================================================================
-TTFT          : median=   37.6ms  p95=   43.6ms  mean=   37.2ms
-TPOT (e2e)    : median=    4.9ms  p95=   12.6ms  mean=    6.2ms
-Throughput    :  2992.9 tok/s aggregate,  374.1 tok/s per client
-Total tokens  : 2048  wall=0.68s
-
-========================================================================
- SERVER   (16/16 clients succeeded)
-========================================================================
-TTFT          : median=   40.3ms  p95=   45.6ms  mean=   40.9ms
-TPOT (e2e)    : median=   17.2ms  p95=   19.9ms  mean=   13.8ms
-Throughput    :  1497.3 tok/s aggregate,   93.6 tok/s per client
-Total tokens  : 4096  wall=2.74s
+TTFT             : median=   46.1ms  p95=   57.7ms  mean=   45.5ms
+TPOT (e2e)       : median=   11.2ms  p95=   50.7ms  mean=   14.4ms
+Throughput       :  1365.0 tok/s aggregate,  170.6 tok/s per client
+Total tokens     : 2048  wall=1.50s
